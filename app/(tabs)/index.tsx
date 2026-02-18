@@ -8,7 +8,7 @@ import * as Sharing from 'expo-sharing';
 import DrawingCanvas from '@/components/DrawingCanvas';
 import DrawingToolbar from '@/components/DrawingToolbar';
 import type { InputMode } from '@/components/DrawingToolbar';
-import { useDrawingHistory } from '@/hooks/useDrawingHistory';
+import { useCanvasHistory } from '@/hooks/useCanvasHistory';
 import { DrawingOptions, ToolType, DEFAULT_ERASER_SIZE } from '@/types/drawing';
 
 // A4 page aspect ratio (width / height)
@@ -17,7 +17,7 @@ const PAGE_MARGIN = 16;
 
 export default function DrawScreen() {
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
-  const history = useDrawingHistory();
+  const history = useCanvasHistory();
   const canvasRef = useCanvasRef();
 
   const [inputMode, setInputMode] = useState<InputMode>('hybrid');

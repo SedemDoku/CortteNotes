@@ -1,5 +1,6 @@
-import React from 'react';
-import { View, TouchableOpacity, Text, StyleSheet } from 'react-native';
+import React, { useState } from 'react';
+import { View, TouchableOpacity, Text, StyleSheet, Modal } from 'react-native';
+import ColorPicker, { Panel1, HueSlider, OpacitySlider, PreviewText } from 'reanimated-color-picker';
 import { ToolType } from '../types/drawing';
 
 export type InputMode = 'hybrid' | 'stylus';
@@ -30,7 +31,6 @@ const ERASER_SIZES = [10, 20, 30, 40, 50];
 const TOOLS: { type: ToolType; label: string; icon: string }[] = [
     { type: 'pen', label: 'Pen', icon: '✏️' },
     { type: 'eraser-blend', label: 'Blend', icon: '🧹' },
-    { type: 'eraser-color', label: 'Color', icon: '🖌️' },
     { type: 'eraser-smart', label: 'Smart', icon: '✂️' },
 ];
 
@@ -52,6 +52,7 @@ export default function DrawingToolbar({
     onEraserSizeChange,
     onExport,
 }: DrawingToolbarProps) {
+    const [showColorPicker, setShowColorPicker] = useState(false);
     const isEraser = toolType !== 'pen';
 
     return (
@@ -135,6 +136,12 @@ export default function DrawingToolbar({
                             ]}
                         />
                     ))}
+                    <TouchableOpacity
+                        onPress={() => setShowColorPicker(true)}
+                        style={[styles.colorButton, styles.addColorButton]}
+                    >
+                        <Text style={styles.addColorText}>+</Text>
+                    </TouchableOpacity>
                 </View>
             )}
 
@@ -166,6 +173,35 @@ export default function DrawingToolbar({
                     );
                 })}
             </View>
+
+            <Modal
+                visible={showColorPicker}
+                transparent={true}
+                animationType="fade"
+                onRequestClose={() => setShowColorPicker(false)}
+            >
+                <View style={styles.modalOverlay}>
+                    <View style={styles.modalContent}>
+                        <Text style={styles.modalTitle}>Select Color</Text>
+                        <ColorPicker
+                            style={styles.picker}
+                            value={currentColor}
+                            onComplete={({ hex }) => onColorChange(hex)}
+                            thumbShape="circle"
+                            boundedThumb
+                        >
+                            <Panel1 style={styles.panelStyle} />
+                            <HueSlider style={styles.sliderStyle} />
+                            <OpacitySlider style={styles.sliderStyle} />
+                            <PreviewText style={styles.previewTxt} colorFormat="hex" />
+                        </ColorPicker>
+
+                        <TouchableOpacity onPress={() => setShowColorPicker(false)} style={styles.closeButton}>
+                            <Text style={styles.closeButtonText}>Done</Text>
+                        </TouchableOpacity>
+                    </View>
+                </View>
+            </Modal>
         </View>
     );
 }
@@ -182,6 +218,7 @@ const styles = StyleSheet.create({
         flexDirection: 'row',
         alignItems: 'center',
         marginBottom: 8,
+        flexWrap: 'wrap',
     },
     label: {
         marginRight: 10,
@@ -195,6 +232,7 @@ const styles = StyleSheet.create({
         backgroundColor: '#007AFF',
         borderRadius: 8,
         marginRight: 8,
+        marginBottom: 8,
     },
     buttonDisabled: {
         backgroundColor: '#bbb',
@@ -227,6 +265,7 @@ const styles = StyleSheet.create({
         minWidth: 56,
         borderWidth: 2,
         borderColor: 'transparent',
+        marginBottom: 8,
     },
     toolButtonActive: {
         borderColor: '#007AFF',
@@ -251,10 +290,63 @@ const styles = StyleSheet.create({
         marginRight: 8,
         borderWidth: 2,
         borderColor: 'transparent',
+        marginBottom: 8,
     },
     colorButtonSelected: {
         borderColor: '#007AFF',
         borderWidth: 3,
+    },
+    addColorButton: {
+        backgroundColor: '#fff',
+        borderWidth: 1,
+        borderColor: '#888',
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    addColorText: {
+        fontSize: 20,
+        color: '#666',
+        marginTop: -2,
+        fontWeight: '600',
+    },
+    modalOverlay: {
+        flex: 1,
+        backgroundColor: 'rgba(0,0,0,0.5)',
+        justifyContent: 'center',
+        alignItems: 'center',
+        padding: 20,
+    },
+    modalContent: {
+        backgroundColor: 'white',
+        borderRadius: 16,
+        padding: 20,
+        width: '100%',
+        maxWidth: 320,
+        alignItems: 'center',
+    },
+    modalTitle: {
+        fontSize: 18,
+        fontWeight: '600',
+        marginBottom: 16,
+        color: '#333',
+    },
+    picker: {
+        width: '100%',
+        gap: 12,
+    },
+    panelStyle: {
+        height: 180,
+        borderRadius: 12,
+    },
+    sliderStyle: {
+        height: 30,
+        borderRadius: 12,
+    },
+    previewTxt: {
+        color: '#333',
+        fontWeight: '600',
+        textAlign: 'center',
+        marginTop: 8,
     },
     sizeButton: {
         width: 36,
@@ -264,11 +356,24 @@ const styles = StyleSheet.create({
         marginRight: 8,
         alignItems: 'center',
         justifyContent: 'center',
+        marginBottom: 8,
     },
     sizeButtonSelected: {
         backgroundColor: '#007AFF',
     },
     sizeDot: {
         backgroundColor: '#333',
+    },
+    closeButton: {
+        marginTop: 16,
+        paddingVertical: 10,
+        paddingHorizontal: 24,
+        backgroundColor: '#007AFF',
+        borderRadius: 8,
+    },
+    closeButtonText: {
+        color: 'white',
+        fontWeight: '600',
+        fontSize: 16,
     },
 });

@@ -1,11 +1,11 @@
 import React, { useState, useMemo, useCallback, useRef, useEffect, RefObject } from 'react';
 import { StyleSheet, View } from 'react-native';
-import { Canvas, Path, Skia, Group, Line as SkiaLine, Rect, Shadow, vec, type CanvasRef } from '@shopify/react-native-skia';
+import { Canvas, Path, Skia, Group, Line as SkiaLine, Rect, Shadow, vec, type CanvasRef, type SkPath } from '@shopify/react-native-skia';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { runOnJS } from 'react-native-reanimated';
 import { getStroke } from 'perfect-freehand';
 import { getSvgPathFromStroke } from '../utils/strokeUtils';
-import { useDrawingHistory } from '../hooks/useDrawingHistory';
+import { useCanvasHistory } from '../hooks/useCanvasHistory';
 import { Point, DrawingOptions, DEFAULT_DRAWING_OPTIONS, ToolType } from '../types/drawing';
 
 export type InputMode = 'hybrid' | 'stylus';
@@ -17,7 +17,7 @@ interface DrawingCanvasProps {
     pageHeight: number;
     pageCount?: number;
     options?: Partial<DrawingOptions>;
-    history: ReturnType<typeof useDrawingHistory>;
+    history: ReturnType<typeof useCanvasHistory>;
     inputMode?: InputMode;
     toolType?: ToolType;
     eraserSize?: number;
@@ -25,18 +25,12 @@ interface DrawingCanvasProps {
 }
 
 // ── Performance constants ────────────────────────────────────
-// Minimum squared distance between sampled points (px²) — skip sub-pixel moves
 const MIN_DIST_SQ = 2.5 * 2.5;
-// After this many points, decimate older points mid-stroke
 const SIMPLIFY_THRESHOLD = 200;
-// Keep this many recent points at full resolution during decimation
 const SIMPLIFY_TAIL = 60;
-// Throttle interval for path generation (~60 fps)
 const THROTTLE_MS = 16;
-// Gap between pages in multi-page mode (px)
 const PAGE_GAP = 40;
 
-/** Thin out points by keeping every Nth one (plus the last). */
 function decimatePoints(points: Point[], keepEvery: number): Point[] {
     if (points.length <= keepEvery) return points;
     const result: Point[] = [];
@@ -61,17 +55,34 @@ export default function DrawingCanvas({
     eraserSize = 20,
     canvasRef,
 }: DrawingCanvasProps) {
-    const { strokes, addStroke, setStrokes } = history;
-    const [currentPathData, setCurrentPathData] = useState<string>('');
+    const { strokes, addStroke, modifyStrokes } = history;
 
-    // ── Refs for gesture state (avoid re-renders per point) ──
+    // ── PERF FIX: Use a counter to trigger re-renders instead of storing path string in state
+    // The actual Skia path lives in a ref, avoiding double-parse on every frame
+    const [livePathVersion, setLivePathVersion] = useState(0);
+    const currentSkiaPathRef = useRef<SkPath | null>(null);
+
+    // ── PERF FIX: Cache parsed Skia paths for committed strokes so they aren't
+    // re-parsed on every re-render (which happens ~60fps while drawing)
+    const parsedPathCacheRef = useRef<Map<string, SkPath>>(new Map());
+
+    // Clean up cache entries for removed strokes
+    useEffect(() => {
+        const currentIds = new Set(strokes.map((s) => s.id));
+        for (const id of parsedPathCacheRef.current.keys()) {
+            if (!currentIds.has(id)) {
+                parsedPathCacheRef.current.delete(id);
+            }
+        }
+    }, [strokes]);
+
+    // ── Refs for gesture state ───────────────────────────────
     const pointsRef = useRef<Point[]>([]);
     const isStylusRef = useRef<boolean>(false);
     const ignoreGestureRef = useRef<boolean>(false);
     const activeToolRef = useRef<ToolType>('pen');
     const currentPageRef = useRef(0);
 
-    // Keep prop snapshots in refs so gesture callbacks always see latest values
     const inputModeRef = useRef(inputMode);
     const toolTypeRef = useRef(toolType);
     const eraserSizeRef = useRef(eraserSize);
@@ -84,7 +95,6 @@ export default function DrawingCanvas({
     useEffect(() => { pageHeightRef.current = pageHeight; }, [pageHeight]);
 
     // ── Canvas navigation (zoom & pan) ───────────────────────
-    // Center the page in the viewport initially
     const initialTx = (width - pageWidth) / 2;
     const initialTy = (height - pageHeight) / 2;
     const viewScaleRef = useRef(1);
@@ -103,7 +113,6 @@ export default function DrawingCanvas({
     const drawingOptionsRef = useRef(drawingOptions);
     useEffect(() => { drawingOptionsRef.current = drawingOptions; });
 
-    /** Clamp translate so the pages always stay at least partially visible. */
     const totalContentHeight = pageCount * pageHeight + Math.max(0, pageCount - 1) * PAGE_GAP;
 
     const clampTransform = useCallback(
@@ -132,25 +141,11 @@ export default function DrawingCanvas({
                 clampedTy = (height - scaledContentH) / 2;
             }
 
-            const didClampX = clampedTx !== tx;
-            const didClampY = clampedTy !== ty;
-            if (didClampX || didClampY) {
-                console.log('[CLAMP]', {
-                    scale: scale.toFixed(3),
-                    input: { tx: tx.toFixed(1), ty: ty.toFixed(1) },
-                    output: { tx: clampedTx.toFixed(1), ty: clampedTy.toFixed(1) },
-                    boundsX: { min: minTx.toFixed(1), max: maxTx.toFixed(1), crossed: minTx >= maxTx },
-                    boundsY: { min: minTy.toFixed(1), max: maxTy.toFixed(1), crossed: minTy >= maxTy },
-                    viewport: { w: width, h: height },
-                    scaledPage: { w: scaledPageW.toFixed(1), h: scaledContentH.toFixed(1) },
-                });
-            }
-
             return { tx: clampedTx, ty: clampedTy };
         },
         [width, height, pageWidth, totalContentHeight],
     );
-    // Auto-scroll to newly added page
+
     const prevPageCountRef = useRef(pageCount);
     useEffect(() => {
         if (pageCount > prevPageCountRef.current) {
@@ -165,16 +160,14 @@ export default function DrawingCanvas({
         }
         prevPageCountRef.current = pageCount;
     }, [pageCount, pageHeight, clampTransform]);
-    // Throttle state
+
     const lastPathTimeRef = useRef(0);
     const pendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-    /** Generate an SVG path string from points, with mid-stroke decimation for long strokes. */
     const generatePathFromPoints = useCallback(
         (pts: Point[], last: boolean): string => {
             if (pts.length < 2) return '';
 
-            // Mid-stroke decimation: thin older points, keep tail at full res
             let usePts = pts;
             if (!last && pts.length > SIMPLIFY_THRESHOLD) {
                 const tail = pts.slice(-SIMPLIFY_TAIL);
@@ -199,19 +192,25 @@ export default function DrawingCanvas({
             });
             return getSvgPathFromStroke(outlinePoints);
         },
-        [], // all values come from refs
+        [],
     );
 
-    /** Build path from current pointsRef and push to state. */
+    // ── PERF FIX: flushPath now parses the Skia path once here and stores it in a ref.
+    // The state update is a cheap version counter bump — no string stored in state,
+    // no second MakeFromSVGString call in useMemo. Live preview still triggers a re-render.
     const flushPath = useCallback(
         (isFinal: boolean) => {
             const pathData = generatePathFromPoints(pointsRef.current, isFinal);
-            setCurrentPathData(pathData);
+            if (pathData) {
+                currentSkiaPathRef.current = Skia.Path.MakeFromSVGString(pathData);
+            } else {
+                currentSkiaPathRef.current = null;
+            }
+            setLivePathVersion((v) => v + 1);
         },
         [generatePathFromPoints],
     );
 
-    /** Throttled path update — at most once per THROTTLE_MS. */
     const schedulePathUpdate = useCallback(() => {
         const now = Date.now();
         const elapsed = now - lastPathTimeRef.current;
@@ -228,34 +227,18 @@ export default function DrawingCanvas({
         }
     }, [flushPath]);
 
-    // ── Gesture callbacks (called via scheduleOnRN) ───────────────
+    // ── Gesture callbacks ────────────────────────────────────
 
     const handleBegin = useCallback(
         (x: number, y: number, pressure: number, hasStylus: boolean) => {
             multiTouchRef.current = false;
 
-            console.log('[GESTURE] begin', {
-                x: x.toFixed(1), y: y.toFixed(1),
-                hasStylus,
-                inputMode: inputModeRef.current,
-                tool: toolTypeRef.current,
-                transform: {
-                    scale: viewScaleRef.current.toFixed(3),
-                    tx: viewTxRef.current.toFixed(1),
-                    ty: viewTyRef.current.toFixed(1),
-                },
-            });
-
-            // Post-pinch cooldown — ignore gestures for 250ms after a pinch ends
             if (Date.now() < pinchCooldownUntilRef.current) {
-                console.log('[GESTURE] → blocked by pinch cooldown');
                 ignoreGestureRef.current = true;
                 return;
             }
 
-            // Finger in stylus-only mode → navigate instead of draw
             if (inputModeRef.current === 'stylus' && !hasStylus) {
-                console.log('[GESTURE] → finger nav mode (stylus-only)');
                 ignoreGestureRef.current = true;
                 isNavigatingRef.current = true;
                 return;
@@ -266,11 +249,9 @@ export default function DrawingCanvas({
             isStylusRef.current = hasStylus;
             activeToolRef.current = toolTypeRef.current;
 
-            // Convert screen coords to world (canvas) coords
             const wx = (x - viewTxRef.current) / viewScaleRef.current;
             const wy = (y - viewTyRef.current) / viewScaleRef.current;
 
-            // Determine which page the touch is on
             const pH = pageHeightRef.current;
             const pageStep = pH + PAGE_GAP;
             const rawPage = Math.floor(wy / pageStep);
@@ -278,14 +259,11 @@ export default function DrawingCanvas({
             const pageTopY = pageIdx * pageStep;
             const localY = wy - pageTopY;
 
-            // Touch is in the gap between pages — ignore
             if (localY > pH || localY < 0) {
-                console.log('[GESTURE] → touch in page gap, ignoring');
                 ignoreGestureRef.current = true;
                 return;
             }
 
-            console.log('[GESTURE] → drawing on page', pageIdx, 'localY:', localY.toFixed(1));
             currentPageRef.current = pageIdx;
             pointsRef.current = [{ x: wx, y: localY, pressure }];
             lastPathTimeRef.current = 0;
@@ -293,32 +271,24 @@ export default function DrawingCanvas({
                 clearTimeout(pendingTimerRef.current);
                 pendingTimerRef.current = null;
             }
-            setCurrentPathData('');
+            currentSkiaPathRef.current = null;
+            setLivePathVersion((v) => v + 1);
         },
         [],
     );
 
     const handleChange = useCallback(
         (x: number, y: number, pressure: number, changeX: number, changeY: number, numPointers: number) => {
-            // Multi-touch detected → stop drawing, let pinch handle it
             if (numPointers > 1 || isPinchActiveRef.current) {
-                if (!multiTouchRef.current) {
-                    console.log('[GESTURE] multi-touch detected (pointers:', numPointers, 'pinchActive:', isPinchActiveRef.current, ')');
-                }
                 multiTouchRef.current = true;
                 return;
             }
-            if (multiTouchRef.current) return; // Don't resume drawing after multi-touch
-
-            // Post-pinch cooldown — suppress pan for 250ms after first finger lifts
+            if (multiTouchRef.current) return;
             if (Date.now() < pinchCooldownUntilRef.current) return;
 
-            // One-finger navigation (stylus mode + finger input)
             if (isNavigatingRef.current) {
                 const rawTx = viewTxRef.current + changeX;
                 const rawTy = viewTyRef.current + changeY;
-                console.log('[NAV] pan delta:', changeX.toFixed(1), changeY.toFixed(1),
-                    'raw:', rawTx.toFixed(1), rawTy.toFixed(1));
                 const clamped = clampTransform(viewScaleRef.current, rawTx, rawTy);
                 viewTxRef.current = clamped.tx;
                 viewTyRef.current = clamped.ty;
@@ -328,13 +298,11 @@ export default function DrawingCanvas({
 
             if (ignoreGestureRef.current) return;
 
-            // Convert screen coords to world coords, then to page-local
             const wx = (x - viewTxRef.current) / viewScaleRef.current;
             const wy = (y - viewTyRef.current) / viewScaleRef.current;
             const pageTopY = currentPageRef.current * (pageHeightRef.current + PAGE_GAP);
             const localY = wy - pageTopY;
 
-            // Distance filter — scale threshold for zoom level
             const scaledMinDistSq = MIN_DIST_SQ / (viewScaleRef.current * viewScaleRef.current);
             const pts = pointsRef.current;
             if (pts.length > 0) {
@@ -344,37 +312,24 @@ export default function DrawingCanvas({
                 if (dx * dx + dy * dy < scaledMinDistSq) return;
             }
 
-            pts.push({ x: wx, y: localY, pressure }); // mutate in-place, no array copy
+            pts.push({ x: wx, y: localY, pressure });
             schedulePathUpdate();
         },
         [schedulePathUpdate, clampTransform],
     );
 
     const handleEnd = useCallback(() => {
-        console.log('[GESTURE] end', {
-            isNavigating: isNavigatingRef.current,
-            multiTouch: multiTouchRef.current,
-            ignored: ignoreGestureRef.current,
-            pointCount: pointsRef.current.length,
-            transform: {
-                scale: viewScaleRef.current.toFixed(3),
-                tx: viewTxRef.current.toFixed(1),
-                ty: viewTyRef.current.toFixed(1),
-            },
-        });
-
-        // End navigation pan
         if (isNavigatingRef.current) {
             isNavigatingRef.current = false;
             ignoreGestureRef.current = false;
             return;
         }
 
-        // Multi-touch was used (pinch zoom) — discard partial stroke
         if (multiTouchRef.current) {
             multiTouchRef.current = false;
             pointsRef.current = [];
-            setCurrentPathData('');
+            currentSkiaPathRef.current = null;
+            setLivePathVersion((v) => v + 1);
             return;
         }
 
@@ -383,7 +338,6 @@ export default function DrawingCanvas({
             return;
         }
 
-        // Flush any pending throttled update
         if (pendingTimerRef.current) {
             clearTimeout(pendingTimerRef.current);
             pendingTimerRef.current = null;
@@ -396,16 +350,17 @@ export default function DrawingCanvas({
         pointsRef.current = [];
 
         if (currentPoints.length < 2) {
-            setCurrentPathData('');
+            currentSkiaPathRef.current = null;
+            setLivePathVersion((v) => v + 1);
             return;
         }
 
-        // ── Smart eraser: remove strokes on this page that were touched ──
         if (tool === 'eraser-smart') {
-            setCurrentPathData('');
+            currentSkiaPathRef.current = null;
+            setLivePathVersion((v) => v + 1);
             const page = currentPageRef.current;
             const toleranceSq = (erSize / 2) * (erSize / 2);
-            setStrokes((prev) =>
+            modifyStrokes((prev) =>
                 prev.filter((stroke) => {
                     if ((stroke.pageIndex ?? 0) !== page) return true;
                     return !currentPoints.some((ep) =>
@@ -421,36 +376,25 @@ export default function DrawingCanvas({
         }
 
         const pathData = generatePathFromPoints(currentPoints, true);
-        setCurrentPathData('');
+        currentSkiaPathRef.current = null;
+        setLivePathVersion((v) => v + 1);
 
         if (pathData) {
-            const isEraser = tool === 'eraser-blend' || tool === 'eraser-color';
+            const isEraser = tool === 'eraser-blend';
             addStroke({
                 id: Date.now().toString(),
                 pathData,
-                color: isEraser
-                    ? tool === 'eraser-color'
-                        ? '#FFFFFF'
-                        : opts.color
-                    : opts.color,
+                color: opts.color,
                 strokeWidth: isEraser ? erSize : opts.size,
                 points: currentPoints,
                 isEraser,
-                eraserType: tool === 'eraser-blend' ? 'blend' : tool === 'eraser-color' ? 'color' : undefined,
+                eraserType: isEraser ? 'blend' : undefined,
                 pageIndex: currentPageRef.current,
             });
         }
-    }, [generatePathFromPoints, addStroke, setStrokes]);
+    }, [generatePathFromPoints, addStroke, modifyStrokes]);
 
     const handleFinalize = useCallback(() => {
-        console.log('[GESTURE] finalize', {
-            transform: {
-                scale: viewScaleRef.current.toFixed(3),
-                tx: viewTxRef.current.toFixed(1),
-                ty: viewTyRef.current.toFixed(1),
-            },
-            wasPinch: isPinchActiveRef.current,
-        });
         if (pendingTimerRef.current) {
             clearTimeout(pendingTimerRef.current);
             pendingTimerRef.current = null;
@@ -460,25 +404,16 @@ export default function DrawingCanvas({
         multiTouchRef.current = false;
         isPinchActiveRef.current = false;
         pointsRef.current = [];
-        setCurrentPathData('');
+        currentSkiaPathRef.current = null;
+        setLivePathVersion((v) => v + 1);
     }, []);
 
     // ── Pinch-to-zoom handlers ────────────────────────────────
 
     const handlePinchStart = useCallback((focalX: number, focalY: number) => {
-        // Stop any pan navigation immediately — pinch takes over
         isPinchActiveRef.current = true;
         multiTouchRef.current = true;
         isNavigatingRef.current = false;
-
-        console.log('[PINCH] start', {
-            focalX: focalX.toFixed(1), focalY: focalY.toFixed(1),
-            currentTransform: {
-                scale: viewScaleRef.current.toFixed(3),
-                tx: viewTxRef.current.toFixed(1),
-                ty: viewTyRef.current.toFixed(1),
-            },
-        });
         savedTransformRef.current = {
             scale: viewScaleRef.current,
             tx: viewTxRef.current,
@@ -489,16 +424,12 @@ export default function DrawingCanvas({
     }, []);
 
     const handlePinchChange = useCallback((eScale: number, eFocalX: number, eFocalY: number) => {
-        // Reject if focal point jumped too far — means a finger lifted mid-pinch
         const prev = lastFocalRef.current;
         const focalDx = eFocalX - prev.x;
         const focalDy = eFocalY - prev.y;
         const focalDistSq = focalDx * focalDx + focalDy * focalDy;
-        const FOCAL_JUMP_THRESHOLD = 50; // px
-        if (focalDistSq > FOCAL_JUMP_THRESHOLD * FOCAL_JUMP_THRESHOLD) {
-            console.log('[PINCH] change REJECTED — focal jumped', Math.sqrt(focalDistSq).toFixed(1), 'px');
-            return;
-        }
+        const FOCAL_JUMP_THRESHOLD = 50;
+        if (focalDistSq > FOCAL_JUMP_THRESHOLD * FOCAL_JUMP_THRESHOLD) return;
         lastFocalRef.current = { x: eFocalX, y: eFocalY };
 
         const { scale: s0, tx: tx0, ty: ty0 } = savedTransformRef.current;
@@ -510,16 +441,6 @@ export default function DrawingCanvas({
         const newTx = eFocalX - (fx0 - tx0) * ratio;
         const newTy = eFocalY - (fy0 - ty0) * ratio;
 
-        console.log('[PINCH] change', {
-            eScale: eScale.toFixed(3),
-            savedScale: s0.toFixed(3),
-            newScale: newScale.toFixed(3),
-            focal: { x: eFocalX.toFixed(1), y: eFocalY.toFixed(1) },
-            savedFocal: { x: fx0.toFixed(1), y: fy0.toFixed(1) },
-            result: { tx: newTx.toFixed(1), ty: newTy.toFixed(1) },
-        });
-
-        // Don't clamp during pinch — focal point tracking must stay exact
         viewScaleRef.current = newScale;
         viewTxRef.current = newTx;
         viewTyRef.current = newTy;
@@ -527,31 +448,14 @@ export default function DrawingCanvas({
     }, []);
 
     const handlePinchEnd = useCallback(() => {
-        // Start cooldown now — blocks pan events for 250ms while the
-        // user lifts their second finger after the first one leaves.
         pinchCooldownUntilRef.current = Date.now() + 250;
-
-        console.log('[PINCH] end — applying clamp', {
-            beforeClamp: {
-                scale: viewScaleRef.current.toFixed(3),
-                tx: viewTxRef.current.toFixed(1),
-                ty: viewTyRef.current.toFixed(1),
-            },
-        });
-        // Clamp to bounds after pinch ends
         const clamped = clampTransform(viewScaleRef.current, viewTxRef.current, viewTyRef.current);
-        console.log('[PINCH] end — after clamp', {
-            tx: clamped.tx.toFixed(1),
-            ty: clamped.ty.toFixed(1),
-            movedX: (clamped.tx - viewTxRef.current).toFixed(1),
-            movedY: (clamped.ty - viewTyRef.current).toFixed(1),
-        });
         viewTxRef.current = clamped.tx;
         viewTyRef.current = clamped.ty;
         setViewTransform({ scale: viewScaleRef.current, tx: clamped.tx, ty: clamped.ty });
     }, [clampTransform]);
 
-    // ── Gesture ──────────────────────────────────────────────
+    // ── Gestures ─────────────────────────────────────────────
 
     const pan = useMemo(
         () =>
@@ -561,7 +465,6 @@ export default function DrawingCanvas({
                     const stylusData = (event as any).stylusData;
                     const hasStylus = stylusData != null;
                     const pressure = stylusData?.pressure ?? 0.5;
-                    console.log('[PAN_GESTURE] onBegin pointers:', event.numberOfPointers);
                     runOnJS(handleBegin)(event.x, event.y, pressure, hasStylus);
                 })
                 .onChange((event) => {
@@ -570,11 +473,9 @@ export default function DrawingCanvas({
                     runOnJS(handleChange)(event.x, event.y, pressure, event.changeX, event.changeY, event.numberOfPointers);
                 })
                 .onEnd(() => {
-                    console.log('[PAN_GESTURE] onEnd');
                     runOnJS(handleEnd)();
                 })
                 .onFinalize(() => {
-                    console.log('[PAN_GESTURE] onFinalize');
                     runOnJS(handleFinalize)();
                 }),
         [handleBegin, handleChange, handleEnd, handleFinalize],
@@ -595,10 +496,7 @@ export default function DrawingCanvas({
         [handlePinchStart, handlePinchChange, handlePinchEnd],
     );
 
-    const composed = useMemo(
-        () => Gesture.Simultaneous(pan, pinch),
-        [pan, pinch],
-    );
+    const composed = useMemo(() => Gesture.Simultaneous(pan, pinch), [pan, pinch]);
 
     // ── Notebook ruled lines ─────────────────────────────────
     const LINE_SPACING = 32;
@@ -635,9 +533,15 @@ export default function DrawingCanvas({
         return lines;
     }, [pageWidth, pageHeight]);
 
+    // ── PERF FIX: Pre-render notebook lines into a memo so they aren't
+    // re-created as new element arrays on every draw re-render
+    const notebookLinesByPage = useMemo(
+        () => Array.from({ length: pageCount }, (_, idx) => renderNotebookLines(idx)),
+        [pageCount, renderNotebookLines],
+    );
+
     // ── Rendering ────────────────────────────────────────────
 
-    // Group strokes by page for efficient per-page rendering
     const strokesByPage = useMemo(() => {
         const map = new Map<number, typeof strokes>();
         for (const stroke of strokes) {
@@ -650,23 +554,18 @@ export default function DrawingCanvas({
         return map;
     }, [strokes]);
 
-    const currentSkiaPath = useMemo(() => {
-        if (!currentPathData) return null;
-        return Skia.Path.MakeFromSVGString(currentPathData);
-    }, [currentPathData]);
-
-    // Live preview styling based on active tool
+    // Live preview styling
     const isBlendEraserLive = toolType === 'eraser-blend';
-    const isColorEraserLive = toolType === 'eraser-color';
     const isSmartEraserLive = toolType === 'eraser-smart';
     const liveColor = isBlendEraserLive
         ? 'white'
-        : isColorEraserLive
-            ? '#FFFFFF'
-            : isSmartEraserLive
-                ? 'rgba(255,0,0,0.25)'
-                : drawingOptions.color;
+        : isSmartEraserLive
+            ? 'rgba(255,0,0,0.25)'
+            : drawingOptions.color;
     const liveBlendMode = isBlendEraserLive ? 'clear' : 'srcOver';
+
+    // Snapshot for render — read ref value once so all pages see the same path this frame
+    const liveSkiaPath = currentSkiaPathRef.current;
 
     return (
         <View style={[styles.container, { width, height }]}>
@@ -683,26 +582,51 @@ export default function DrawingCanvas({
                             {Array.from({ length: pageCount }, (_, pageIdx) => {
                                 const pageOffsetY = pageIdx * (pageHeight + PAGE_GAP);
                                 const pageStrokes = strokesByPage.get(pageIdx) ?? [];
+                                const isCurrentPage = pageIdx === currentPageRef.current;
+
+                                // ── PERF FIX: Only enable the compositing layer when needed.
+                                // Using `layer` unconditionally forces an offscreen surface per
+                                // page on every frame. Only blend-erase strokes actually need it.
+                                const hasBlendEraser = pageStrokes.some(
+                                    (s) => s.isEraser && s.eraserType === 'blend',
+                                );
+                                const needsLayer =
+                                    hasBlendEraser ||
+                                    (isCurrentPage && isBlendEraserLive && liveSkiaPath != null);
 
                                 return (
                                     <Group key={`page-${pageIdx}`} transform={[{ translateY: pageOffsetY }]}>
-                                        {/* Page background (white paper with shadow) */}
+                                        {/* Page background */}
                                         <Rect x={0} y={0} width={pageWidth} height={pageHeight} color="white">
                                             <Shadow dx={2} dy={3} blur={8} color="rgba(0,0,0,0.3)" />
                                         </Rect>
 
-                                        {renderNotebookLines(pageIdx)}
+                                        {/* ── PERF FIX: Use pre-memoised line elements */}
+                                        {notebookLinesByPage[pageIdx]}
 
                                         <Group
                                             clip={Skia.XYWHRect(0, 0, pageWidth, pageHeight)}
-                                            layer
+                                            layer={needsLayer}
                                         >
                                             {pageStrokes.map((stroke) => {
-                                                const isBlendEraser = stroke.isEraser && stroke.eraserType === 'blend';
+                                                const isBlendEraser =
+                                                    stroke.isEraser && stroke.eraserType === 'blend';
+
+                                                // ── PERF FIX: Retrieve cached SkPath; parse once and store.
+                                                // Without this, MakeFromSVGString runs for every stroke on
+                                                // every re-render (~60fps while drawing).
+                                                let skPath = parsedPathCacheRef.current.get(stroke.id);
+                                                if (!skPath) {
+                                                    skPath =
+                                                        Skia.Path.MakeFromSVGString(stroke.pathData) ??
+                                                        Skia.Path.Make();
+                                                    parsedPathCacheRef.current.set(stroke.id, skPath);
+                                                }
+
                                                 return (
                                                     <Path
                                                         key={stroke.id}
-                                                        path={Skia.Path.MakeFromSVGString(stroke.pathData) ?? Skia.Path.Make()}
+                                                        path={skPath}
                                                         style="fill"
                                                         color={isBlendEraser ? 'white' : stroke.color}
                                                         blendMode={isBlendEraser ? 'clear' : 'srcOver'}
@@ -710,9 +634,10 @@ export default function DrawingCanvas({
                                                 );
                                             })}
 
-                                            {pageIdx === currentPageRef.current && currentSkiaPath ? (
+                                            {/* Live stroke preview — uses pre-parsed ref, no extra parse */}
+                                            {isCurrentPage && liveSkiaPath ? (
                                                 <Path
-                                                    path={currentSkiaPath}
+                                                    path={liveSkiaPath}
                                                     style="fill"
                                                     color={liveColor}
                                                     blendMode={liveBlendMode as any}
