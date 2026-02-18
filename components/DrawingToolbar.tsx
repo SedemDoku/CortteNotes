@@ -20,6 +20,7 @@ interface DrawingToolbarProps {
     onToolChange: (tool: ToolType) => void;
     eraserSize: number;
     onEraserSizeChange: (size: number) => void;
+    onExport: () => void;
 }
 
 const COLORS = ['#000000', '#FF0000', '#00AA00', '#0000FF', '#FF8800', '#8800FF'];
@@ -49,6 +50,7 @@ export default function DrawingToolbar({
     onToolChange,
     eraserSize,
     onEraserSizeChange,
+    onExport,
 }: DrawingToolbarProps) {
     const isEraser = toolType !== 'pen';
 
@@ -86,6 +88,10 @@ export default function DrawingToolbar({
                     <Text style={styles.buttonText}>
                         {inputMode === 'stylus' ? '✏️ Stylus' : '👆 Hybrid'}
                     </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity onPress={onExport} style={[styles.button, styles.exportButton]}>
+                    <Text style={styles.buttonText}>📤 Export</Text>
                 </TouchableOpacity>
             </View>
 
@@ -201,6 +207,9 @@ const styles = StyleSheet.create({
     },
     hybridButton: {
         backgroundColor: '#34C759',
+    },
+    exportButton: {
+        backgroundColor: '#FF9500',
     },
     buttonText: {
         color: 'white',

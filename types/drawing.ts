@@ -14,6 +14,7 @@ export interface Stroke {
   points: Point[];
   isEraser: boolean;
   eraserType?: 'blend' | 'color'; // only set when isEraser is true
+  pageIndex: number; // which page this stroke belongs to (0-based)
 }
 
 export interface DrawingOptions {
